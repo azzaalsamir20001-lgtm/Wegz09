@@ -4122,39 +4122,335 @@ function fixMonthlyContractsTo98(targetCount = 98) {
     localStorage.setItem('baseCount', adjustedStart);
     if (typeof updateUI === 'function') updateUI();
 } 
-let officeQuickState = { fileName: '', wb: null, sheet: '', rows: [] };
-let _oqT = null;
-const _oqN = s => String(s ?? '').toLowerCase().replace(/[إأآا]/g, 'ا').replace(/[ىي]/g, 'ي').replace(/ة/g, 'ه').replace(/ؤ/g, 'و').replace(/ئ/g, 'ي').replace(/[\u064B-\u065F]/g, '').replace(/\s+/g, ' ').trim();
+let officeQuickState = {
+  mode: null,
+  fileName: '',
+  workbook: null,
+  sheetNames: [],
+  currentSheet: '',
+  rows: [],
+  docText: ''
+};
+let officeQuickSearchTimer = null;
+
+function _oqNorm(s) {
+  return String(s ?? '')
+    .toLowerCase()
+    .replace(/[إأآا]/g, 'ا')
+    .replace(/[ىي]/g, 'ي')
+    .replace(/ة/g, 'ه')
+    .replace(/ؤ/g, 'و')
+    .replace(/ئ/g, 'ي')
+    .replace(/[\u064B-\u065F]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function _oqEsc(s) {
+  return String(s || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function highlightSearchTerm(t, q) {
+  const s = escapeHtml(t ?? '');
+  const k = (q || '').trim();
+  if (!k) return s;
+  try {
+    return s.replace(
+      new RegExp('(' + _oqEsc(escapeHtml(k)) + ')', 'gi'),
+      '<mark style="background:rgba(251,191,36,.35);color:var(--text);padding:1px 3px;border-radius:4px;font-weight:900">$1</mark>'
+    );
+  } catch (e) {
+    return s;
+  }
+}
+
 function _oqDB(mode, val) {
-  return new Promise(res => {
+  return new Promise(function (res) {
     if (!window.indexedDB) return res(null);
     const req = indexedDB.open('SevenWorldOQ', 1);
-    req.onupgradeneeded = e => { if (!e.target.result.objectStoreNames.contains('f')) e.target.result.createObjectStore('f'); };
-    req.onsuccess = e => {
-      const st = e.target.result.transaction('f', mode === 'get' ? 'readonly' : 'readwrite').objectStore('f');
-      const op = mode === 'get' ? st.get('k') : mode === 'put' ? st.put(val, 'k') : st.delete('k');
-      op.onsuccess = () => res(op.result ?? null);
-      op.onerror = () => res(null);
+    req.onupgradeneeded = function (e) {
+      if (!e.target.result.objectStoreNames.contains('f')) {
+        e.target.result.createObjectStore('f');
+      }
     };
-    req.onerror = () => res(null);
+    req.onsuccess = function (e) {
+      const st = e.target.result
+        .transaction('f', mode === 'get' ? 'readonly' : 'readwrite')
+        .objectStore('f');
+      const op = mode === 'get' ? st.get('k') : mode === 'put' ? st.put(val, 'k') : st.delete('k');
+      op.onsuccess = function () {
+        res(op.result ?? null);
+      };
+      op.onerror = function () {
+        res(null);
+      };
+    };
+    req.onerror = function () {
+      res(null);
+    };
   });
 }
+
 function _oqLoadSheet(sn) {
-  if (!officeQuickState.wb || !sn) { officeQuickState.rows = []; renderOfficeQuickSearch(); return; }
-  const raw = XLSX.utils.sheet_to_json(officeQuickState.wb.Sheets[sn], { header: 1, defval: '', blankrows: false });
-  officeQuickState.rows = raw.map(r => r.map(c => String(c ?? '').trim())).filter(r => r.some(Boolean));
+  if (!officeQuickState.workbook || !sn) {
+    officeQuickState.rows = [];
+    renderOfficeQuickSearch();
+    return;
+  }
+  const raw = XLSX.utils.sheet_to_json(officeQuickState.workbook.Sheets[sn], {
+    header: 1,
+    defval: '',
+    blankrows: false
+  });
+  officeQuickState.rows = raw
+    .map(function (r) {
+      return r.map(function (c) {
+        return String(c ?? '').trim();
+      });
+    })
+    .filter(function (r) {
+      return r.some(Boolean);
+    });
   renderOfficeQuickSearch();
 }
-function _oqApply(name, buf) {
+
+function _oqApply(name, lower, buf) {
   officeQuickState.fileName = name;
-  const lb = document.getElementById('officeQuickFileLabel'); if (lb) lb.textContent = '📄 ' + name;
+  const lb = document.getElementById('officeQuickFileLabel');
+  if (lb) lb.textContent = '📄 ' + name;
+  const sr = document.getElementById('officeQuickSheetRow');
+
+  if (lower.endsWith('.docx') && typeof mammoth !== 'undefined') {
+    return mammoth.extractRawText({ arrayBuffer: buf }).then(function (r) {
+      officeQuickState = {
+        ...officeQuickState,
+        mode: 'doc',
+        workbook: null,
+        sheetNames: [],
+        currentSheet: '',
+        rows: [],
+        docText: r.value || ''
+      };
+      if (sr) sr.style.display = 'none';
+      renderOfficeQuickSearch();
+    });
+  }
+
+  if (lower.endsWith('.txt')) {
+    officeQuickState = {
+      ...officeQuickState,
+      mode: 'doc',
+      workbook: null,
+      sheetNames: [],
+      currentSheet: '',
+      rows: [],
+      docText: new TextDecoder('utf-8').decode(buf)
+    };
+    if (sr) sr.style.display = 'none';
+    renderOfficeQuickSearch();
+    return Promise.resolve();
+  }
+
   const wb = XLSX.read(new Uint8Array(buf), { type: 'array', dense: true });
-  officeQuickState.wb = wb;
-  officeQuickState.sheet = (wb.SheetNames && wb.SheetNames[0]) || '';
-  const sr = document.getElementById('officeQuickSheetRow'), ss = document.getElementById('officeQuickSheetSelect');
-  if (sr && ss && wb.SheetNames && wb.SheetNames.length) {
-    sr.style.display = wb.SheetNames.length > 1 ? 'block' : 'none';
-    ss.innerHTML = wb.SheetNames.map(n
+  officeQuickState = {
+    ...officeQuickState,
+    mode: 'sheet',
+    workbook: wb,
+    sheetNames: wb.SheetNames || [],
+    currentSheet: (wb.SheetNames && wb.SheetNames[0]) || '',
+    rows: [],
+    docText: ''
+  };
+  const ss = document.getElementById('officeQuickSheetSelect');
+  if (sr && ss && officeQuickState.sheetNames.length > 0) {
+    sr.style.display = officeQuickState.sheetNames.length > 1 ? 'block' : 'none';
+    ss.innerHTML = officeQuickState.sheetNames
+      .map(function (n) {
+        return '<option value="' + escapeHtml(n) + '">' + escapeHtml(n) + '</option>';
+      })
+      .join('');
+    ss.value = officeQuickState.currentSheet;
+  }
+  _oqLoadSheet(officeQuickState.currentSheet);
+  return Promise.resolve();
+}
+
+function handleOfficeQuickFileUpload(e) {
+  const f = e.target.files && e.target.files[0];
+  e.target.value = '';
+  if (!f) return;
+  const lo = f.name.toLowerCase();
+  const rd = new FileReader();
+  rd.onload = function (ev) {
+    const b = ev.target.result;
+    Promise.resolve(_oqApply(f.name, lo, b))
+      .then(function () {
+        _oqDB('put', { name: f.name, lower: lo, buf: b });
+        if (typeof showToast === 'function') showToast('تم التحميل والحفظ ✅', 'success');
+      })
+      .catch(function (err) {
+        if (typeof showToast === 'function') showToast('خطأ: ' + err.message, 'error');
+      });
+  };
+  rd.readAsArrayBuffer(f);
+}
+
+function loadOfficeQuickSheetData(sn) {
+  _oqLoadSheet(sn);
+}
+
+function changeOfficeQuickSheet() {
+  const s = document.getElementById('officeQuickSheetSelect');
+  if (!s) return;
+  officeQuickState.currentSheet = s.value;
+  _oqLoadSheet(officeQuickState.currentSheet);
+}
+
+function resetOfficeQuickSearch() {
+  const i = document.getElementById('officeQuickSearchInput');
+  if (i) i.value = '';
+  renderOfficeQuickSearch();
+}
+
+function clearOfficeQuickViewer() {
+  officeQuickState = {
+    mode: null,
+    fileName: '',
+    workbook: null,
+    sheetNames: [],
+    currentSheet: '',
+    rows: [],
+    docText: ''
+  };
+  const lb = document.getElementById('officeQuickFileLabel');
+  if (lb) lb.textContent = '📂 اختيار ملف (Excel / Word / TXT)';
+  const sr = document.getElementById('officeQuickSheetRow');
+  if (sr) sr.style.display = 'none';
+  const i = document.getElementById('officeQuickSearchInput');
+  if (i) i.value = '';
+  const m = document.getElementById('officeQuickMetaBar');
+  if (m) m.textContent = 'لم يتم تحميل ملف بعد.';
+  const bx = document.getElementById('officeQuickResultsBox');
+  if (bx) {
+    bx.innerHTML =
+      '<div style="text-align:center;color:var(--text-muted);padding:14px 8px;font-weight:700">ارفع ملف إكسيل أو وورد من الزر بالأعلى لبدء البحث الفوري.</div>';
+  }
+  _oqDB('del');
+}
+
+function renderOfficeQuickSearch() {
+  const el = document.getElementById('officeQuickSearchInput');
+  if (el && !el._b) {
+    el.removeAttribute('oninput');
+    el.addEventListener('input', function () {
+      clearTimeout(officeQuickSearchTimer);
+      officeQuickSearchTimer = setTimeout(renderOfficeQuickSearch, 120);
+    });
+    el._b = 1;
+  }
+  const bx = document.getElementById('officeQuickResultsBox');
+  const me = document.getElementById('officeQuickMetaBar');
+  if (!bx || !me) return;
+
+  if (!officeQuickState.mode) {
+    me.textContent = 'لم يتم تحميل ملف بعد.';
+    return;
+  }
+
+  const q = (el?.value || '').trim();
+  const qn = _oqNorm(q);
+
+  if (officeQuickState.mode === 'sheet') {
+    const rows = officeQuickState.rows || [];
+    if (!rows.length) {
+      me.textContent = '📄 ' + officeQuickState.fileName + ' • فارغ';
+      bx.innerHTML = '';
+      return;
+    }
+    const cc = Math.max(...rows.map(function (r) { return r.length; }), 1);
+    const mr = !qn
+      ? rows
+      : rows.filter(function (r) {
+          return r.some(function (v) {
+            return _oqNorm(v).includes(qn);
+          });
+        });
+    me.textContent =
+      '📄 ' +
+      officeQuickState.fileName +
+      ' (' +
+      officeQuickState.currentSheet +
+      ') • النتائج: ' +
+      mr.length +
+      ' من ' +
+      rows.length;
+    let h = '<div style="overflow-x:auto"><table class="data-table" style="min-width:260px"><tbody>';
+    mr.slice(0, 80).forEach(function (r) {
+      h += '<tr>';
+      for (let c = 0; c < cc; c++) {
+        h += '<td>' + highlightSearchTerm(r[c] ?? '', q) + '</td>';
+      }
+      h += '</tr>';
+    });
+    h += '</tbody></table></div>';
+    bx.innerHTML = h;
+    return;
+  }
+
+  const lines = (officeQuickState.docText || '')
+    .split(/\r?\n/)
+    .map(function (l) {
+      return l.trim();
+    })
+    .filter(Boolean);
+  const ml = !qn
+    ? lines
+    : lines.filter(function (l) {
+        return _oqNorm(l).includes(qn);
+      });
+  me.textContent = '📄 ' + officeQuickState.fileName + ' • المطابقات: ' + ml.length + ' من ' + lines.length + ' سطر';
+  bx.innerHTML = ml.length
+    ? ml
+        .slice(0, 100)
+        .map(function (l, i) {
+          return (
+            '<div style="padding:8px 10px;border-bottom:1px dashed var(--border);line-height:1.6;font-weight:700"><span style="color:var(--primary);font-weight:900;margin-left:6px">' +
+            (i + 1) +
+            '.</span><span>' +
+            highlightSearchTerm(l, q) +
+            '</span></div>'
+          );
+        })
+        .join('')
+    : '<div style="text-align:center;color:var(--text-muted);padding:12px">لا توجد سطور مطابقة لـ "' + escapeHtml(q) + '".</div>';
+}
+
+function copyOfficeQuickResults() {
+  const bx = document.getElementById('officeQuickResultsBox');
+  const txt = (bx ? bx.innerText || '' : '').trim();
+  if (!txt) return;
+  if (typeof copyToClipboard === 'function') {
+    copyToClipboard(txt).then(function (ok) {
+      if (typeof showToast === 'function') {
+        showToast(ok ? 'تم النسخ ✅' : 'تعذر النسخ', ok ? 'success' : 'error');
+      }
+    });
+  }
+}
+
+async function _oqRestore() {
+  if (officeQuickState && officeQuickState.mode) return;
+  const sv = await _oqDB('get');
+  if (sv && sv.name && sv.buf) {
+    try {
+      await _oqApply(sv.name, sv.lower || sv.name.toLowerCase(), sv.buf);
+    } catch (e) {}
+  }
+}
+
+window.addEventListener('DOMContentLoaded', function () {
+  setTimeout(_oqRestore, 250);
+});
 </script>
 </body>
 </html>
